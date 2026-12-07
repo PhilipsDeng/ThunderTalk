@@ -22,6 +22,8 @@ import time
 
 import pyperclip
 
+from thundertalk.core.audio_diagnostics import audio_diagnostic
+
 if platform.system() == "Darwin":
     from AppKit import (
         NSApplicationActivateIgnoringOtherApps,
@@ -51,21 +53,70 @@ _FRONTMOST_POLL_INTERVAL = 0.01
 _FRONTMOST_ACTIVATION_TIMEOUT = 0.30
 
 
-def save_frontmost_app() -> None:
+@dataclass(frozen=True)
+class PasteTarget:
+    app: str = ""
+    pid: int | None = None
+
+
+def _focused_application_pid() -> int | None:
+    """Ask accessibility which application actually has keyboard focus.
+
+    In particular, do not infer focus from a remembered app or window title.
+    Bound the AX call so a stalled application cannot delay recording.
+    """
+    if _SYSTEM != "Darwin":
+        return None
+    try:
+        from ApplicationServices import (AXUIElementCreateSystemWide, AXUIElementCopyAttributeValue,
+                                         AXUIElementGetPid, AXUIElementSetMessagingTimeout)
+        root = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(root, 0.1)
+        error, focused = AXUIElementCopyAttributeValue(root, "AXFocusedApplication", None)
+        if error or focused is None:
+            return None
+        error, pid = AXUIElementGetPid(focused, None)
+        return int(pid) if not error and pid > 0 else None
+    except Exception:
+        return None
+
+
+def _frontmost_application():
+    pid = _focused_application_pid()
+    if pid is not None:
+        app = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+        if app is not None:
+            return app
+    return NSWorkspace.sharedWorkspace().frontmostApplication()
+
+
+def saved_target() -> PasteTarget:
+    with _lock:
+        return PasteTarget(_previous_app or "", _previous_app_pid)
+
+
+def save_frontmost_app() -> PasteTarget:
     """Synchronously snapshot the currently active app BEFORE overlay shows."""
     global _previous_app, _previous_app_pid
     if _SYSTEM == "Darwin":
         try:
-            app = NSWorkspace.sharedWorkspace().frontmostApplication()
+            app = _frontmost_application()
             name = str(app.localizedName() or "").strip() if app else ""
             if name and name.lower() not in ("thundertalk", "python", "python3"):
-                _previous_app = name
-                _previous_app_pid = int(app.processIdentifier()) if app else None
+                with _lock:
+                    _previous_app = name
+                    _previous_app_pid = int(app.processIdentifier())
+                audio_diagnostic("dictation_target", pid=_previous_app_pid)
                 print(f"[Focus] Saved frontmost app: {name}")
             else:
-                print(f"[Focus] Frontmost is self ({name}), keeping previous: {_previous_app}")
+                # Never carry a previous take's target into an unknown/self take.
+                with _lock:
+                    _previous_app, _previous_app_pid = None, None
+                audio_diagnostic("dictation_target_unavailable")
         except Exception:
-            pass
+            with _lock:
+                _previous_app, _previous_app_pid = None, None
+    return saved_target()
 
 
 def paste_text(text: str, keep_clipboard: bool = False) -> None:
@@ -204,7 +255,7 @@ def _get_frontmost_app() -> str:
     """Return the name of the currently frontmost application."""
     if _SYSTEM == "Darwin":
         try:
-            app = NSWorkspace.sharedWorkspace().frontmostApplication()
+            app = _frontmost_application()
             return str(app.localizedName() or "").strip() if app else ""
         except Exception:
             return ""
@@ -264,9 +315,14 @@ def _wait_for_frontmost_app(target_app: str, timeout: float = _FRONTMOST_ACTIVAT
     return False
 
 
-def _do_paste(text: str, keep_clipboard: bool = False) -> None:
+def _do_paste(text: str, keep_clipboard: bool = False, *,
+              target: PasteTarget | None = None, require_focus: bool = False) -> bool:
     started_at = time.perf_counter()
     with _paste_lock:
+        target = target if target is not None else saved_target()
+        if require_focus and _SYSTEM == "Darwin" and not _target_has_focus(target):
+            audio_diagnostic("paste_skipped", reason="target_changed", target_pid=target.pid)
+            return False
         # Save original clipboard if we need to restore it later
         original_clipboard = None
         if keep_clipboard:
@@ -277,10 +333,9 @@ def _do_paste(text: str, keep_clipboard: bool = False) -> None:
                 original_clipboard = None
 
         try:
-            with _lock:
-                prev = _previous_app
+            prev = target.app
 
-            if _SYSTEM == "Darwin" and prev:
+            if _SYSTEM == "Darwin" and prev and not require_focus:
                 current = _get_frontmost_app()
                 try:
                     if current.lower() != prev.lower():
@@ -299,6 +354,9 @@ def _do_paste(text: str, keep_clipboard: bool = False) -> None:
 
             time.sleep(_POST_CLIPBOARD_SETTLE)
 
+            if require_focus and _SYSTEM == "Darwin" and not _target_has_focus(target):
+                audio_diagnostic("paste_skipped", reason="target_changed_before_key", target_pid=target.pid)
+                return False
             if _SYSTEM == "Darwin":
                 _send_cmd_v_darwin()
             elif _SYSTEM == "Linux":
@@ -316,6 +374,7 @@ def _do_paste(text: str, keep_clipboard: bool = False) -> None:
 
             elapsed_ms = int((time.perf_counter() - started_at) * 1000)
             print(f"[Paste] Submitted to target app in {elapsed_ms}ms (target={prev or 'current'})")
+            return True
 
         finally:
             # Restore original clipboard after paste completes
@@ -410,9 +469,13 @@ def frontmost_app() -> str:
 
 def _frontmost_pid() -> int | None:
     try:
-        return int(NSWorkspace.sharedWorkspace().frontmostApplication().processIdentifier())
+        return int(_frontmost_application().processIdentifier())
     except Exception:
         return None
+
+
+def _target_has_focus(target: PasteTarget) -> bool:
+    return target.pid is not None and target.pid == _frontmost_pid()
 
 
 def supports_undo(app: str) -> bool:
@@ -440,15 +503,20 @@ class PasteTicket:
                 self.pid == _frontmost_pid() and self.app == _get_frontmost_app())
 
 
-def paste_dictation(text: str, keep_clipboard=False) -> PasteTicket:
+def paste_dictation(text: str, keep_clipboard=False, *, target: PasteTarget | None = None,
+                    on_skipped=None) -> PasteTicket:
     """Paste raw text immediately and return a ticket for conditional replacement."""
-    ticket = PasteTicket(frontmost_app(), _previous_app_pid, activity.generation)
+    target = target if target is not None else saved_target()
+    ticket = PasteTicket(target.app, target.pid, activity.generation)
 
     def run():
         try:
-            _do_paste(text, keep_clipboard)
+            pasted = _do_paste(text, keep_clipboard, target=target, require_focus=True)
+            if not pasted and on_skipped is not None:
+                on_skipped()
             # Never absorb user activity that happened during paste into baseline.
-            ticket.valid = ticket.valid and ticket.generation == activity.generation and supports_undo(ticket.app)
+            ticket.valid = (bool(pasted) and ticket.valid and ticket.generation == activity.generation
+                            and supports_undo(ticket.app))
         except Exception:
             ticket.valid = False
         finally:

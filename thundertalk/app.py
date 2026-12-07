@@ -37,7 +37,7 @@ from thundertalk.core.system_audio import (
     mute_system_audio, recover_system_audio, shutdown_system_audio, stop_recording_and_restore,
     audio_diagnostic,
 )
-from thundertalk.core.text_output import paste_text, save_frontmost_app
+from thundertalk.core.text_output import PasteTarget, paste_text, save_frontmost_app
 from thundertalk.ui.main_window import MainWindow
 from thundertalk.ui.overlay import VoiceOverlay
 from thundertalk.ui.tray import TrayIcon
@@ -356,6 +356,7 @@ class Pipeline(QObject):
     escape_signal = Signal()
     audio_ready = Signal(object)
     capture_ready = Signal(object)
+    paste_skipped = Signal(int)
     review_ready = Signal(str, str, str)    # original, translated, tgt_lang
     review_started = Signal(str, str)       # original, tgt_lang (popup loads now)
 
@@ -371,6 +372,7 @@ class Pipeline(QObject):
         self._ducking_session = None
         self._stopping_session = None
         self._take_id = 0               # one per dictation; Esc cancels by id (#13)
+        self._dictation_target = PasteTarget()
         self._cancelled_take = -1
         # All in-flight QThread workers are kept alive in this list. Each
         # worker's `.finished` signal removes it. Single-reference patterns
@@ -519,7 +521,7 @@ def main() -> None:
             return QGuiApplication.primaryScreen()
         from thundertalk.core import text_output as _to
         from thundertalk.core.active_display import window_center
-        at = window_center(_to._previous_app_pid)
+        at = window_center(_to._frontmost_pid())
         return QGuiApplication.screenAt(QPoint(*at)) if at else None
 
     overlay.set_screen_finder(_dictation_screen)
@@ -881,7 +883,11 @@ def main() -> None:
             if window.accept_onboarding_dictation(text):
                 return
             # Dispatch the recovered/final text after its history entry is durable.
-            ticket = text_output.paste_dictation(text, not settings.get("save_to_clipboard"))
+            take = recording.get("take", -1) if recording else -1
+            target = recording.get("target", PasteTarget()) if recording else text_output.saved_target()
+            ticket = text_output.paste_dictation(
+                text, not settings.get("save_to_clipboard"), target=target,
+                on_skipped=lambda: pipe.paste_skipped.emit(take))
             if pipe._last_paste is not None:
                 pipe._last_paste.invalidate()
             pipe._last_paste = ticket
@@ -1174,7 +1180,7 @@ def main() -> None:
             # Dismiss any leftover Review popup from a previous round
             review_overlay.hide_review()
             _cancel_cleanup()
-            save_frontmost_app()
+            pipe._dictation_target = save_frontmost_app()
             # Names around the cursor become hotwords for this take; read off the UI thread.
             context.start(text_output._previous_app_pid if settings.get("context_hotwords") is not False else None)
             text_output.activity.set_hotkey(settings.hotkey)
@@ -1215,6 +1221,7 @@ def main() -> None:
                 "language": settings.transcription_language,
                 "hotwords": list(settings.hotwords),
                 "keep": settings.get("keep_recent_recordings"),
+                "target": pipe._dictation_target,
                 "take": take}
 
     @Slot()
@@ -1337,6 +1344,12 @@ def main() -> None:
     pipe.press_signal.connect(hold_gate.press, Qt.QueuedConnection)
     pipe.release_signal.connect(hold_gate.release, Qt.QueuedConnection)
     pipe.chord_signal.connect(hold_gate.chord, Qt.QueuedConnection)
+
+    def _paste_skipped(take: int) -> None:
+        if take == pipe._take_id and not pipe._recording and not pipe._starting:
+            overlay.show_error(t("overlay.target_changed"))
+
+    pipe.paste_skipped.connect(_paste_skipped, Qt.QueuedConnection)
 
     # --- Review overlay (translation confirm popup) -------------------
     # `review_started` fires the moment the original is pasted; popup

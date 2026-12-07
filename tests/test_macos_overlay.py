@@ -136,3 +136,37 @@ def test_bar_follows_the_dictated_window_to_another_display_while_recording(qapp
     assert moves == [bar.bar_origin(QRect(5000, 0, 1600, 900))]
     bar.hide_overlay()
     bar.close()
+
+
+def test_only_hidden_off_space_native_panels_are_recreated():
+    from thundertalk.ui.macos_overlay import _recreate_hidden_window
+    destroyed = []
+    for visible, on_space in ((True, False), (False, True), (False, False)):
+        widget = SimpleNamespace(isVisible=lambda: visible, destroy=lambda: destroyed.append((visible, on_space)))
+        window = SimpleNamespace(isOnActiveSpace=lambda: on_space)
+        _recreate_hidden_window(widget, window)
+    assert destroyed == [(False, False)]
+
+
+def test_native_surface_recreation_preserves_widget_state(qapp):
+    import pytest
+    if qapp.platformName() != 'cocoa':
+        pytest.skip('requires Cocoa native surfaces')
+    import objc
+    from thundertalk.ui.overlay import VoiceOverlay
+    from thundertalk.ui.macos_overlay import _recreate_hidden_window
+    bar = VoiceOverlay()
+    bar.show_recording()
+    bar.hide()  # native hidden; keep the recording widget state and timer
+    state, position = bar._state, bar.pos()
+    before = objc.objc_object(c_void_p=int(bar.winId())).window().windowNumber()
+    _recreate_hidden_window(bar, SimpleNamespace(isOnActiveSpace=lambda: False))
+    assert bar._state == state and bar.pos() == position and bar._anim.isActive()
+    bar._present()
+    native = objc.objc_object(c_void_p=int(bar.winId())).window()
+    assert native.windowNumber() != before
+    assert bar.isVisible() and native.isOnActiveSpace()
+    assert not native.canBecomeKeyWindow() and not native.isKeyWindow()
+    assert native.level() == 8
+    bar.hide_overlay()
+    bar.close()

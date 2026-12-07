@@ -610,6 +610,7 @@ _STRINGS: dict[str, dict[str, str]] = {
     # ── Overlay ─────────────────────────────────────────────────────
     "overlay.listening": {"en": "Listening…", "zh": "正在聆听…"},
     "overlay.cancelled": {"en": "Cancelled · not inserted, text kept in History", "zh": "已取消 · 未插入，文字留在历史记录里"},
+    "overlay.target_changed": {"en": "Input focus changed · text kept in History", "zh": "输入目标已变化 · 文字已保留在历史记录"},
     "overlay.transcribing": {"en": "Transcribing…", "zh": "正在转写…"},
 
     # ── Capture ─────────────────────────────────────────────────────

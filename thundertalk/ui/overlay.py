@@ -24,7 +24,7 @@ from thundertalk.core.proofread_diff import display_text, proofread_pages
 from thundertalk.ui import theme
 from thundertalk.ui.icons import paint_icon
 from thundertalk.ui.keys import display_combo
-from thundertalk.ui.macos_overlay import configure_overlay
+from thundertalk.ui.macos_overlay import configure_overlay, prepare_overlay
 
 
 # The widget is a little larger than the bar so a faint edge shadow fits.
@@ -422,6 +422,7 @@ class VoiceOverlay(QWidget):
             s = s or self.screen()
             if s:
                 self.move(self.bar_origin(s.availableGeometry()))
+            prepare_overlay(self)
             configure_overlay(self)
             self.show()
             # QWidget.showEvent runs before the platform maps the window.

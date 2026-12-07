@@ -11,6 +11,32 @@ from thundertalk.core.audio_diagnostics import audio_diagnostic
 log = logging.getLogger(__name__)
 
 
+def prepare_overlay(widget) -> None:
+    """Discard a hidden native panel left in the previous fullscreen Space.
+
+    A QWidget being visible and its NSWindow belonging to the active Space
+    are separate states. Recreate only the native surface, before showing;
+    keep the widget, position, timers and recording state intact.
+    """
+    if sys.platform != "darwin" or QGuiApplication.platformName() != "cocoa":
+        return
+    if widget.windowHandle() is None or widget.isVisible():
+        return
+    try:
+        import objc
+        window = objc.objc_object(c_void_p=int(widget.winId())).window()
+        if window is not None:
+            _recreate_hidden_window(widget, window)
+    except Exception as exc:
+        audio_diagnostic("hud_space_refresh_failed", error=type(exc).__name__)
+
+
+def _recreate_hidden_window(widget, window) -> None:
+    if not widget.isVisible() and not window.isOnActiveSpace():
+        widget.destroy()
+        audio_diagnostic("hud_space_recreated")
+
+
 def configure_overlay(widget) -> None:
     # winId is an NSView only with the Cocoa platform (not offscreen tests).
     if sys.platform != "darwin" or QGuiApplication.platformName() != "cocoa":
